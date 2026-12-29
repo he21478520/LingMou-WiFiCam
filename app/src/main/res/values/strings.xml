@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">灵眸 WiFiCam</string>
+    <string name="app_slogan">同一 WiFi 下的远程摄像头 · 实时预览 · 录像拍照 · 插件扩展</string>
+    <string name="channel_name">摄像头服务</string>
+    <string name="channel_desc">保持摄像头在线并对外提供局域网预览</string>
+</resources>

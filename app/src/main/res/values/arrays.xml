@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string-array name="resolution_labels">
+        <item>1080p 全高清（推荐）</item>
+        <item>720p 流畅</item>
+        <item>480p 省流量</item>
+    </string-array>
+    <string-array name="resolution_values">
+        <item>1920</item>
+        <item>1280</item>
+        <item>854</item>
+    </string-array>
+</resources>
