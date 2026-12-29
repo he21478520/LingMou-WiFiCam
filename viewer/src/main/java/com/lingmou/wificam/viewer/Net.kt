@@ -21,10 +21,11 @@ object Net {
         path: String,
         params: Map<String, String> = emptyMap(),
         pin: String = "",
+        token: String = "",
         timeout: Int = 4000,
         cb: (String?) -> Unit
     ) {
-        pool.execute { cb(request(base, path, params, pin, timeout)) }
+        pool.execute { cb(request(base, path, params, pin, timeout, token)) }
     }
 
     fun request(
@@ -32,13 +33,15 @@ object Net {
         path: String,
         params: Map<String, String>,
         pin: String,
-        timeout: Int
+        timeout: Int,
+        token: String = ""
     ): String? {
         var conn: HttpURLConnection? = null
         try {
             val query = ArrayList<String>()
             for ((k, v) in params) query.add(k + "=" + URLEncoder.encode(v, "UTF-8"))
             if (pin.isNotEmpty()) query.add("pin=" + URLEncoder.encode(pin, "UTF-8"))
+            if (token.isNotEmpty()) query.add("token=" + URLEncoder.encode(token, "UTF-8"))
             val url = base.trimEnd('/') + path + (if (query.isEmpty()) "" else "?" + query.joinToString("&"))
             conn = (URL(url).openConnection() as HttpURLConnection).apply {
                 connectTimeout = timeout
