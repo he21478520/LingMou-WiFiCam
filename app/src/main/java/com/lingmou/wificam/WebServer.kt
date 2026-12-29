@@ -14,7 +14,7 @@ import java.net.URLDecoder
 import java.util.Locale
 
 /**
- * 零依赖的局域网 HTTP 服务（ServerSocket 手写，不引第三方库）：
+ * 零依费的局域网 HTTP 服务（ServerSocket 手写，不引第三方库）：
  *  - /            网页控制台（assets/web/index.html）
  *  - /stream.mjpg MJPEG 实时流（多客户端共享同一份最新帧）
  *  - /snapshot.jpg 单帧快照
@@ -150,9 +150,13 @@ class WebServer(
         when (path) {
             "/", "/index.html" -> sendHtml(socket)
 
-            "/stream.mjpg" -> streamMjpeg(socket)
+            "/stream.mjpg" -> {
+                service.ensureCamera(3000)
+                streamMjpeg(socket)
+            }
 
             "/snapshot.jpg" -> {
+                service.ensureCamera(3000)
                 val jpeg = engine.latestJpeg
                 if (jpeg == null) sendText(socket, 503, "画面还没准备好，请先开启推流")
                 else sendJpeg(socket, jpeg)
@@ -160,7 +164,38 @@ class WebServer(
 
             "/api/status" -> sendJson(socket, statusJson())
 
+            "/api/wake" -> {
+                val ok = service.ensureCamera(3500)
+                sendJson(socket, result(ok, if (ok) "摄像头已唤醒" else "唤醒失败，请检查相机"))
+            }
+
+            "/api/sleep" -> {
+                service.stopStream()
+                sendJson(socket, result(true, "摄像头已释放（省电），下次观看会自动唤醒"))
+            }
+
+            "/api/power" -> {
+                val on = q["on"]?.let { it == "1" || it == "true" } ?: !Prefs.powerSave
+                Prefs.powerSave = on
+                q["idle"]?.toIntOrNull()?.let { Prefs.idleSec = it }
+                val msg = if (on) "省电模式已开：无人观看 ${Prefs.idleSec}s 后自动关摄像头" else "省电模式已关：摄像头保持常开"
+                sendJson(socket, result(true, msg))
+            }
+
+            "/api/cloud" -> {
+                q["host"]?.takeIf { it.isNotBlank() }?.let { Prefs.cloudHost = it }
+                q["port"]?.toIntOrNull()?.let { Prefs.cloudPort = it }
+                q["token"]?.takeIf { it.isNotBlank() }?.let { Prefs.cloudToken = it }
+                val on = q["on"]?.let { it == "1" || it == "true" } ?: Prefs.cloudOn
+                Prefs.cloudOn = on
+                if (on) RemoteTunnel.restart(context) else RemoteTunnel.stop()
+                val url = RemoteTunnel.remoteUrl(context)
+                val msg = if (on) "远端已开启：$url" else "远端已关闭"
+                sendJson(socket, result(true, msg))
+            }
+
             "/api/photo" -> {
+                service.ensureCamera(3000)
                 val f = service.capturePhoto(q["prefix"] ?: "WEB")
                 val msg = if (f != null) "已保存 " + f.name else "拍摄失败，请检查相机"
                 sendJson(socket, result(f != null, msg))
@@ -187,6 +222,34 @@ class WebServer(
                     val tail = if (count > 0) "，共 " + count + " 张" else "，不限张数"
                     sendJson(socket, result(true, "定时拍照已开启：每 " + interval + " 秒一张" + tail))
                 }
+            }
+
+            "/api/night" -> {
+                val on = q["on"]?.let { it == "1" || it == "true" } ?: Prefs.nightOn
+                val start = q["start"]?.toIntOrNull()
+                val end = q["end"]?.toIntOrNull()
+                val interval = q["interval"]?.toIntOrNull()
+                val useLong = q["long"]?.let { it == "1" || it == "true" }
+                val shot = q["shot"]?.toIntOrNull()
+                shot?.let { Prefs.nightShotSec = it }
+                service.setNightWatch(on, start, end, interval, useLong)
+                val msg = if (on) {
+                    "夜间巡检已开：" + Prefs.nightStartHour + "点 → 次日" + Prefs.nightEndHour +
+                        "点，每 " + Prefs.nightIntervalSec + "s 一张" +
+                        if (Prefs.nightUseLong) "（夜视长曝光 " + Prefs.nightShotSec + "s）" else ""
+                } else "夜间巡检已关"
+                sendJson(socket, result(true, msg))
+            }
+
+            "/api/nightshot" -> {
+                val sec = (q["sec"]?.toIntOrNull() ?: Prefs.nightShotSec).let { if (it >= 30) 30 else 10 }
+                Prefs.nightShotSec = sec
+                service.touch()
+                // 长曝光要等 10~30s，先回话再后台拍，避免网页端等到超时
+                sendJson(socket, result(true, "夜视长曝光 ${sec}s 已开始，拍完会自动出现在「文件库 · 照片」"))
+                Thread({
+                    runCatching { service.nightShot(sec) }
+                }, "nightshot-web").start()
             }
 
             "/api/torch" -> {
@@ -290,6 +353,7 @@ class WebServer(
         var last = -1L
         try {
             while (running && !socket.isClosed) {
+                service.touch()
                 val jpeg = engine.latestJpeg
                 val seq = engine.latestSeq
                 if (jpeg != null && seq != last) {
@@ -340,6 +404,30 @@ class WebServer(
             "\"quality\":" + Prefs.quality + "," +
             "\"longSide\":" + Prefs.longSide + "," +
             "\"rotate\":" + Prefs.rotate + "," +
+            "\"storagePhotosMb\":" + String.format(Locale.US, "%.1f", service.mediaSizeMb("photo")) + "," +
+            "\"storageRecordsMb\":" + String.format(Locale.US, "%.1f", service.mediaSizeMb("record")) + "," +
+            "\"powerSave\":" + Prefs.powerSave + "," +
+            "\"idleSec\":" + Prefs.idleSec + "," +
+            "\"deviceId\":\"" + esc(service.deviceId()) + "\"," +
+            "\"cloud\":{" +
+            "\"on\":" + Prefs.cloudOn + "," +
+            "\"connected\":" + RemoteTunnel.connected + "," +
+            "\"host\":\"" + esc(Prefs.cloudHost) + "\"," +
+            "\"port\":" + Prefs.cloudPort + "," +
+            "\"url\":\"" + esc(RemoteTunnel.remoteUrl(context)) + "\"," +
+            "\"state\":\"" + esc(RemoteTunnel.lastEvent) + "\"," +
+            "\"error\":\"" + esc(RemoteTunnel.lastError) + "\"" +
+            "}," +
+            "\"night\":{" +
+            "\"on\":" + Prefs.nightOn + "," +
+            "\"active\":" + service.nightActive() + "," +
+            "\"start\":" + Prefs.nightStartHour + "," +
+            "\"end\":" + Prefs.nightEndHour + "," +
+            "\"interval\":" + Prefs.nightIntervalSec + "," +
+            "\"useLong\":" + Prefs.nightUseLong + "," +
+            "\"shotSec\":" + Prefs.nightShotSec + "," +
+            "\"shots\":" + service.nightShots +
+            "}," +
             "\"requests\":" + requestCount +
             "}"
     }
