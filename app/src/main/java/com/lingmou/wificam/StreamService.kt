@@ -137,7 +137,54 @@ class StreamService : Service() {
         createChannel()
         startForegroundCompat()
         startServer()
+        RemoteTunnel.ensure(this)
+        startIdleWatch()
+        startNightWatch()
         EventBus.log("服务已启动，访问 ${url()}")
+        if (Prefs.cloudOn) EventBus.log("云端远程地址：${RemoteTunnel.remoteUrl(this)}")
+    }
+
+    /** 有人看/有动作就算活跃，用于省电熄灯 */
+    @Volatile
+    var lastActivity = System.currentTimeMillis()
+        private set
+
+    fun touch() {
+        lastActivity = System.currentTimeMillis()
+    }
+
+    /** 按需开摄像头：已经在跑直接返回；否则启动并等首帧（最多 timeoutMs） */
+    fun ensureCamera(timeoutMs: Long = 2500): Boolean {
+        touch()
+        if (engine.running && engine.latestJpeg != null) return true
+        if (!engine.running) startStream()
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (engine.latestJpeg != null) return true
+            runCatching { Thread.sleep(40) }
+        }
+        return engine.latestJpeg != null
+    }
+
+    /** 省电模式：无人观看 N 秒后释放摄像头，避免长时间发热耗电 */
+    private fun startIdleWatch() {
+        val s = scope ?: return
+        s.launch {
+            while (isActive) {
+                delay(2000)
+                if (!Prefs.powerSave) continue
+                if (!engine.running || engine.recording) continue
+                if (clientCount > 0 || timerInterval > 0) {
+                    touch()
+                    continue
+                }
+                val idle = System.currentTimeMillis() - lastActivity
+                if (idle >= Prefs.idleSec * 1000L) {
+                    stopStream()
+                    EventBus.log("省电模式：已闲置 ${idle / 1000}s，摄像头已释放")
+                }
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -162,6 +209,7 @@ class StreamService : Service() {
 
     override fun onDestroy() {
         timerJob?.cancel()
+        RemoteTunnel.stop()
         server?.stop()
         engine.shutdown()
         scope?.cancel()
@@ -179,6 +227,7 @@ class StreamService : Service() {
             EventBus.log("缺少相机权限，无法启动画面")
             return
         }
+        touch()
         engine.start()
         updateNotification()
     }
@@ -208,13 +257,21 @@ class StreamService : Service() {
 
     // ---------------- 媒体 ----------------
 
-    fun capturePhoto(prefix: String = "IMG"): File? = engine.capturePhoto(prefix)
+    fun capturePhoto(prefix: String = "IMG"): File? {
+        touch()
+        return engine.capturePhoto(prefix)
+    }
 
-    fun startRecord(): Boolean = engine.startRecording() != null
+    fun startRecord(): Boolean {
+        touch()
+        ensureCamera(3000)
+        return engine.startRecording() != null
+    }
 
     fun stopRecord(): Boolean = engine.stopRecording()
 
     fun setTimer(intervalSec: Int, count: Int) {
+        touch()
         timerJob?.cancel()
         timerJob = null
         timerInterval = intervalSec.coerceAtLeast(0)
@@ -229,6 +286,7 @@ class StreamService : Service() {
             var shot = 0
             while (isActive) {
                 delay(timerInterval * 1000L)
+                ensureCamera(3000)
                 capturePhoto("TIMER")
                 shot++
                 if (count > 0) {
@@ -244,8 +302,102 @@ class StreamService : Service() {
         EventBus.log("定时拍照：每 ${timerInterval}s 一张，共 ${if (count <= 0) "不限" else count} 张")
     }
 
-    fun resolveMedia(name: String?, type: String?): File? {
-        if (name.isNullOrBlank() || name.contains('/') || name.contains("..")) return null
+    // ---------------- 夜间巡检 / 夜视长曝光 ----------------
+
+    @Volatile
+    var lastNightShotAt = 0L
+        private set
+
+    @Volatile
+    var nightShots = 0
+        private set
+
+    /** 当前是否处在夜间窗口（默认 23:00 → 次日 12:00） */
+    fun inNightWindow(): Boolean {
+        val h = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
+        val s = Prefs.nightStartHour
+        val e = Prefs.nightEndHour
+        return when {
+            s == e -> false
+            s < e -> h in s until e
+            else -> h >= s || h < e
+        }
+    }
+
+    fun nightActive(): Boolean = Prefs.nightOn && inNightWindow()
+
+    /** 夜间没人看时，每隔 N 秒自动拍一张；拍完立刻释放摄像头，白天/有人看时不打扰 */
+    private fun startNightWatch() {
+        val s = scope ?: return
+        s.launch {
+            while (isActive) {
+                delay(3000)
+                if (!nightActive()) continue
+                if (clientCount > 0 || timerInterval > 0 || engine.recording) continue
+                val gap = System.currentTimeMillis() - lastNightShotAt
+                if (gap < Prefs.nightIntervalSec * 1000L - 2000) continue
+                lastNightShotAt = System.currentTimeMillis()
+                captureNightOnce()
+            }
+        }
+    }
+
+    private suspend fun captureNightOnce() {
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            try {
+                if (Prefs.nightUseLong) {
+                    val wasRunning = engine.running
+                    stopStream()
+                    val r = NightShot.snapshot(this@StreamService, photosDir(), Prefs.nightShotSec)
+                    if (r.ok) {
+                        nightShots++
+                    } else {
+                        EventBus.log("夜间夜拍失败：${r.msg}")
+                    }
+                    if (wasRunning || clientCount > 0) startStream()
+                } else {
+                    val ok = ensureCamera(4000)
+                    val f = if (ok) capturePhoto("NIGHT") else null
+                    if (f != null) nightShots++ else EventBus.log("夜间拍照失败：画面没准备好")
+                    stopStream()
+                }
+            } catch (t: Throwable) {
+                EventBus.log("夜间拍照异常：${t.message}")
+            }
+        }
+    }
+
+    /** 立即用夜视长曝光拍一张（10s / 30s），会临时占用摄像头，拍完自动恢复推流 */
+    fun nightShot(sec: Int): Pair<Boolean, String> {
+        touch()
+        if (engine.recording) return false to "正在录像，先停录像再夜拍"
+        val wasRunning = engine.running
+        stopStream()
+        val r = NightShot.snapshot(this, photosDir(), sec)
+        if (wasRunning || clientCount > 0) startStream()
+        lastNightShotAt = System.currentTimeMillis()
+        if (r.ok) nightShots++
+        return r.ok to r.msg
+    }
+
+    fun setNightWatch(on: Boolean, startHour: Int?, endHour: Int?, intervalSec: Int?, useLong: Boolean?) {
+        Prefs.nightOn = on
+        startHour?.let { Prefs.nightStartHour = it }
+        endHour?.let { Prefs.nightEndHour = it }
+        intervalSec?.let { Prefs.nightIntervalSec = it }
+        useLong?.let { Prefs.nightUseLong = it }
+        lastNightShotAt = 0L
+        val msg = if (!on) {
+            "夜间定时拍照已关闭"
+        } else {
+            "夜间定时拍照已开启：${Prefs.nightStartHour}:00 → 次日 ${Prefs.nightEndHour}:00，没人看每 ${Prefs.nightIntervalSec}s 一张" +
+                if (Prefs.nightUseLong) "（夜视长曝光 ${Prefs.nightShotSec}s）" else ""
+        }
+        EventBus.log(msg)
+        updateNotification()
+    }
+
+    fun resolveMedia(name: String?, type: String?): File? {        if (name.isNullOrBlank() || name.contains('/') || name.contains("..")) return null
         val dir = if (type == "record") recordsDir() else photosDir()
         return File(dir, name)
     }
@@ -271,6 +423,18 @@ class StreamService : Service() {
     }
 
     // ---------------- 网络信息 ----------------
+
+    fun remoteUrl(): String = RemoteTunnel.remoteUrl(this)
+
+    fun cloudConnected(): Boolean = RemoteTunnel.connected
+
+    fun deviceId(): String = RemoteTunnel.deviceId(this)
+
+    fun applyCloud(on: Boolean) {
+        Prefs.cloudOn = on
+        if (on) RemoteTunnel.restart(this) else RemoteTunnel.stop()
+        updateNotification()
+    }
 
     fun ipAddress(): String {
         runCatching {
@@ -334,6 +498,9 @@ class StreamService : Service() {
             append(" · ")
             append(if (engine.running) "${engine.encodedFps}fps ${engine.frameSize.width}x${engine.frameSize.height}" else "等待启动")
             if (engine.recording) append(" · 录像中")
+            if (Prefs.cloudOn) append(if (RemoteTunnel.connected) " · 云端已连接" else " · 云端正连接")
+            if (Prefs.powerSave && !engine.running) append(" · 省电待机")
+            if (nightActive()) append(" · 夜间巡检 每${Prefs.nightIntervalSec}s")
         }
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_camera)
