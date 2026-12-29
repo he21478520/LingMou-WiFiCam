@@ -193,6 +193,18 @@ class MainActivity : AppCompatActivity() {
             tvUrl.text = svc.url()
             btnPush.text = if (running) "停止画面" else "启动服务"
             btnRecord.text = if (eng.recording) "停止录像" else "录像"
+            val remote = findViewById<TextView>(R.id.tvRemoteUrl)
+            remote.text = when {
+                !Prefs.cloudOn -> "云端远程：未开启"
+                RemoteTunnel.connected -> "云端远程：" + RemoteTunnel.remoteUrl(this)
+                else -> "云端远程：连接中（" + RemoteTunnel.lastEvent + "）"
+            }
+            val nightHint = findViewById<TextView>(R.id.tvNightHint)
+            nightHint.text = when {
+                !Prefs.nightOn -> "夜拍期间请把手机固定住（三脚架/支架），手抖会糊"
+                svc.nightActive() -> "夜间巡检进行中：每 ${Prefs.nightIntervalSec}s 一张 · 本次已拍 ${svc.nightShots} 张"
+                else -> "夜间巡检已开，当前不在时间段（${Prefs.nightStartHour}:00 → 次日 ${Prefs.nightEndHour}:00）"
+            }
         }
     }
 
@@ -265,6 +277,115 @@ class MainActivity : AppCompatActivity() {
             refreshAll()
             toast("设置已保存，服务已重启")
         }
+
+        // ---------------- 夜间定时拍照 / 夜视长曝光 ----------------
+        val swNight = findViewById<MaterialSwitch>(R.id.swNightWatch)
+        val swNightLong = findViewById<MaterialSwitch>(R.id.swNightLong)
+        val etNStart = findViewById<EditText>(R.id.etNightStart)
+        val etNEnd = findViewById<EditText>(R.id.etNightEnd)
+        val etNSec = findViewById<EditText>(R.id.etNightSec)
+        swNight.isChecked = Prefs.nightOn
+        swNightLong.isChecked = Prefs.nightUseLong
+        etNStart.setText(Prefs.nightStartHour.toString())
+        etNEnd.setText(Prefs.nightEndHour.toString())
+        etNSec.setText(Prefs.nightIntervalSec.toString())
+
+        fun applyNight() {
+            val start = etNStart.text.toString().toIntOrNull()?.coerceIn(0, 23) ?: Prefs.nightStartHour
+            val end = etNEnd.text.toString().toIntOrNull()?.coerceIn(0, 23) ?: Prefs.nightEndHour
+            val sec = etNSec.text.toString().toIntOrNull()?.coerceIn(10, 3600) ?: Prefs.nightIntervalSec
+            etNStart.setText(start.toString())
+            etNEnd.setText(end.toString())
+            etNSec.setText(sec.toString())
+            service?.setNightWatch(swNight.isChecked, start, end, sec, swNightLong.isChecked)
+        }
+
+        swNight.setOnCheckedChangeListener { _, v ->
+            applyNight()
+            toast(if (v) "夜间定时拍照已开：没人看时自动巡检" else "夜间定时拍照已关")
+        }
+        swNightLong.setOnCheckedChangeListener { _, v ->
+            Prefs.nightUseLong = v
+            toast(if (v) "夜拍改用长曝光：${Prefs.nightShotSec} 秒一张" else "夜拍改回普通快拍")
+        }
+        listOf(etNStart, etNEnd, etNSec).forEach { et ->
+            et.setOnFocusChangeListener { _, hasFocus -> if (!hasFocus) applyNight() }
+        }
+
+        fun doNightShot(sec: Int) {
+            val svc = service
+            if (svc == null) {
+                toast("服务未就绪")
+                return
+            }
+            Prefs.nightShotSec = sec
+            toast("夜视长曝光 ${sec}s 开始，请保持手机不动…")
+            Thread({
+                val r = runCatching { svc.nightShot(sec) }.getOrNull()
+                runOnUiThread {
+                    when {
+                        r == null -> toast("夜拍失败")
+                        r.first -> toast("夜拍完成：${r.second}")
+                        else -> toast("夜拍失败：${r.second}")
+                    }
+                    refreshAll()
+                }
+            }, "nightshot-ui").start()
+        }
+
+        findViewById<MaterialButton>(R.id.btnNight10).setOnClickListener { doNightShot(10) }
+        findViewById<MaterialButton>(R.id.btnNight30).setOnClickListener { doNightShot(30) }
+
+        // ---------------- 省电 / 云端 / 升级 ----------------
+        val swPower = findViewById<MaterialSwitch>(R.id.swPowerSave)
+        val etIdle = findViewById<EditText>(R.id.etIdleSec)
+        swPower.isChecked = Prefs.powerSave
+        etIdle.setText(Prefs.idleSec.toString())
+        swPower.setOnCheckedChangeListener { _, v ->
+            Prefs.powerSave = v
+            toast(if (v) "省电模式已开：没人看会自动关摄像头" else "省电模式已关：摄像头保持常开")
+        }
+        etIdle.setOnFocusChangeListener { _, hasFocus ->
+            if (!hasFocus) {
+                Prefs.idleSec = etIdle.text.toString().toIntOrNull() ?: 20
+                etIdle.setText(Prefs.idleSec.toString())
+            }
+        }
+
+        val swCloud = findViewById<MaterialSwitch>(R.id.swCloud)
+        val etHost = findViewById<EditText>(R.id.etCloudHost)
+        val etCPort = findViewById<EditText>(R.id.etCloudPort)
+        val etCToken = findViewById<EditText>(R.id.etCloudToken)
+        etHost.setText(Prefs.cloudHost)
+        etCPort.setText(Prefs.cloudPort.toString())
+        swCloud.isChecked = Prefs.cloudOn
+
+        fun applyCloud() {
+            Prefs.cloudHost = etHost.text.toString().ifBlank { Prefs.cloudHost }
+            Prefs.cloudPort = etCPort.text.toString().toIntOrNull() ?: Prefs.cloudPort
+            val t = etCToken.text.toString().trim()
+            if (t.isNotEmpty()) Prefs.cloudToken = t
+            etCToken.setText("")
+            if (Prefs.cloudOn) RemoteTunnel.restart(this) else RemoteTunnel.stop()
+            refreshAll()
+        }
+
+        swCloud.setOnCheckedChangeListener { _, v ->
+            Prefs.cloudOn = v
+            applyCloud()
+            toast(if (v) "正在连接云端…" else "云端远程已关闭")
+        }
+        findViewById<MaterialButton>(R.id.btnCloudCopy).setOnClickListener {
+            val url = RemoteTunnel.remoteUrl(this)
+            val cm = getSystemService(ClipboardManager::class.java)
+            cm.setPrimaryClip(ClipData.newPlainText("remote", url))
+            toast("远程地址已复制：$url")
+        }
+        findViewById<MaterialButton>(R.id.btnUpgrade).setOnClickListener {
+            Updater.checkAndUpgrade(this) { msg -> toast(msg) }
+        }
+        findViewById<TextView>(R.id.tvVersion).text =
+            "当前版本 v" + Updater.currentVersionName(this) + " · 云端地址需在服务器放行端口后可用"
     }
 
     // ---------------- 按钮 ----------------
