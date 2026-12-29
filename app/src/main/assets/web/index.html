@@ -231,6 +231,52 @@
     </div>
 
     <div class="grp">
+      <div class="grp-title">省电 / 发热控制</div>
+      <div style="display:flex;align-items:center;gap:10px;margin-bottom:8px">
+        <div class="switch" id="swPower"></div>
+        <div style="flex:1;font-size:12.5px">无人观看自动关摄像头</div>
+      </div>
+      <div class="field"><label>闲置(秒)</label><input type="number" id="idleSec" value="20" min="5" max="600" /></div>
+      <div class="grid2">
+        <button class="btn" id="btnSleep">立即释放摄像头</button>
+        <button class="btn" id="btnWake">立即唤醒</button>
+      </div>
+      <div class="hint" id="powerHint" style="margin-top:6px">省电模式打开后，没人看就自动断电摄像头，点开画面会自动唤醒</div>
+    </div>
+
+    <div class="grp">
+      <div class="grp-title">夜间定时拍照 / 夜视长曝光</div>
+      <div style="display:flex;align-items:center;gap:10px;margin-bottom:8px">
+        <div class="switch" id="swNight"></div>
+        <div style="flex:1;font-size:12.5px">没人看时自动巡检（23:00 → 次日 12:00）</div>
+      </div>
+      <div class="grid2">
+        <div class="field"><label>起(点)</label><input type="number" id="nightStart" value="23" min="0" max="23" /></div>
+        <div class="field"><label>止(次日点)</label><input type="number" id="nightEnd" value="12" min="0" max="23" /></div>
+      </div>
+      <div class="field"><label>间隔(秒)</label><input type="number" id="nightSec" value="60" min="10" max="3600" /></div>
+      <div class="grid2">
+        <button class="btn" id="btnNight10">10秒夜拍</button>
+        <button class="btn" id="btnNight30">30秒夜拍</button>
+      </div>
+      <div class="hint" id="nightHint" style="margin-top:6px">夜拍请把手机固定住，手抖会糊</div>
+    </div>
+
+    <div class="grp">
+      <div class="grp-title">云端远程（外网也能看）</div>
+      <div style="display:flex;align-items:center;gap:10px;margin-bottom:8px">
+        <div class="switch" id="swCloud"></div>
+        <div style="flex:1;font-size:12.5px">开启云端中继</div>
+      </div>
+      <div class="field"><label>服务器</label><input type="text" id="cloudHost" placeholder="8.137.212.143" /></div>
+      <div class="field"><label>端口</label><input type="number" id="cloudPort" placeholder="8088" /></div>
+      <div class="field"><label>令牌</label><input type="text" id="cloudToken2" placeholder="留空则不修改" /></div>
+      <button class="btn primary" id="btnCloudApply" style="width:100%">保存并连接</button>
+      <div class="hint" id="cloudHint" style="margin-top:8px;word-break:break-all">未开启</div>
+      <button class="btn" id="btnCloudCopy" style="width:100%;margin-top:8px">复制远程地址（发给另一台手机）</button>
+    </div>
+
+    <div class="grp">
       <div class="grp-title">变焦 / 镜头</div>
       <div class="field"><label>缩放</label><input type="range" id="zoom" min="1" max="8" step="0.1" value="1" /></div>
       <div class="hint">左滑近，右滑远；<span id="zoomVal">1.0x</span></div>
@@ -286,14 +332,18 @@
 <script>
 (function(){
   const PIN = new URLSearchParams(location.search).get('pin') || '';
+  // 从云端中继进来时，中继要求带 token；页面里所有请求自动带上
+  const cloudToken = new URLSearchParams(location.search).get('token') || '';
   const $ = (id) => document.getElementById(id);
   let streamRetry = null;
   let fileType = 'photo';
   let lastStatus = null;
 
   function url(path, params){
-    const u = new URL(path, location.origin);
+    // 用 location.href 作基准：既能在局域网根路径 / 下用，也能在云端 /d/<设备号>/ 前缀下用
+    const u = new URL(path.replace(/^\/+/, ''), location.href);
     if (PIN) u.searchParams.set('pin', PIN);
+    if (cloudToken) u.searchParams.set('token', cloudToken);
     if (params) Object.keys(params).forEach(k => u.searchParams.set(k, params[k]));
     return u.toString();
   }
@@ -346,6 +396,31 @@
       ? '<svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>停止录像'
       : '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/></svg>录像';
     $('devLine').textContent = s.url + ' · 端口 ' + s.port + (s.pinRequired ? ' · 已设密码' : '');
+    // 省电
+    $('swPower').classList.toggle('on', !!s.powerSave);
+    if (document.activeElement !== $('idleSec')) $('idleSec').value = s.idleSec;
+    $('powerHint').textContent = s.powerSave
+      ? ('省电模式：无人观看 ' + s.idleSec + 's 后自动关摄像头' + (s.streaming ? '' : '（当前摄像头已释放，点画面自动唤醒）'))
+      : '省电模式已关：摄像头保持常开（会持续发热）';
+    // 夜间巡检
+    const n = s.night || {};
+    $('swNight').classList.toggle('on', !!n.on);
+    if (document.activeElement !== $('nightStart')) $('nightStart').value = n.start;
+    if (document.activeElement !== $('nightEnd')) $('nightEnd').value = n.end;
+    if (document.activeElement !== $('nightSec')) $('nightSec').value = n.interval;
+    $('nightHint').textContent = !n.on
+      ? '夜拍请把手机固定住，手抖会糊'
+      : (n.active
+        ? ('夜间巡检中：每 ' + n.interval + 's 一张 · 本次已拍 ' + n.shots + ' 张')
+        : ('已开启，当前不在时间段（' + n.start + ':00 → 次日 ' + n.end + ':00）'));
+    // 云端
+    const c = s.cloud || {};
+    $('swCloud').classList.toggle('on', !!c.on);
+    if (document.activeElement !== $('cloudHost')) $('cloudHost').value = c.host || '';
+    if (document.activeElement !== $('cloudPort')) $('cloudPort').value = c.port || '';
+    $('cloudHint').textContent = c.on
+      ? ((c.connected ? '已连接 · ' : '连接中 · ') + (c.url || '') + (c.error ? ' · ' + c.error : ''))
+      : '未开启（开启后外网手机也能直接看）';
     $('timerHint').textContent = s.timerInterval > 0
       ? ('运行中：每 ' + s.timerInterval + ' 秒一张' + (s.timerRemaining > 0 ? '，剩余 ' + s.timerRemaining + ' 张' : ''))
       : '0 表示不限张数';
@@ -404,6 +479,45 @@
       size: $('setSize').value, rotate: $('setRotate').value
     });
     if (r) toast(r.msg);
+  };
+
+  // ---------- 省电 / 云端 ----------
+  $('swPower').onclick = async () => {
+    const on = $('swPower').classList.contains('on') ? 0 : 1;
+    const r = await call('api/power', {on, idle: $('idleSec').value});
+    if (r){ toast(r.msg); if (on) $('swPower').classList.add('on'); else $('swPower').classList.remove('on'); }
+  };
+  $('idleSec').onchange = async () => { await call('api/power', {on: $('swPower').classList.contains('on') ? 1 : 0, idle: $('idleSec').value}); toast('已保存闲置时间'); };
+  $('btnSleep').onclick = async () => { const r = await call('api/sleep'); if (r) toast(r.msg); };
+  $('btnWake').onclick = async () => { const r = await call('api/wake'); if (r) toast(r.msg); };
+
+  // ---------- 夜间巡检 / 夜拍 ----------
+  $('swNight').onclick = async () => {
+    const on = $('swNight').classList.contains('on') ? 0 : 1;
+    const r = await call('api/night', {
+      on, start: $('nightStart').value, end: $('nightEnd').value, interval: $('nightSec').value
+    });
+    if (r) { toast(r.msg); $('swNight').classList.toggle('on'); }
+  };
+  $('btnNight10').onclick = async () => {
+    const r = await call('api/nightshot', {sec: 10});
+    if (r) toast(r.msg);
+  };
+  $('btnNight30').onclick = async () => {
+    const r = await call('api/nightshot', {sec: 30});
+    if (r) toast(r.msg);
+  };
+
+  $('btnCloudApply').onclick = async () => {
+    const r = await call('api/cloud', {
+      on: $('swCloud').classList.contains('on') ? 0 : 1,
+      host: $('cloudHost').value, port: $('cloudPort').value, token: $('cloudToken2').value
+    });
+    if (r){ toast(r.msg); $('swCloud').classList.toggle('on'); }
+  };
+  $('btnCloudCopy').onclick = () => {    const t = $('cloudHint').textContent || '';
+    if (!t.startsWith('http')) { toast('先开启云端'); return; }
+    navigator.clipboard?.writeText(t).then(()=>toast('远程地址已复制')).catch(()=>toast(t));
   };
 
   $('btnFull').onclick = () => {
