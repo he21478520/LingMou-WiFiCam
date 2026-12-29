@@ -332,10 +332,10 @@ class WebServer(
             "\"pinRequired\":" + Prefs.pin.isNotEmpty() + "," +
             "\"timerInterval\":" + service.timerInterval + "," +
             "\"timerRemaining\":" + service.timerRemaining + "," +
-            "\"zoom\":" + String.format(Locale.US, "%.2f", engine.zoomRatio) + "," +
-            "\"maxZoom\":" + String.format(Locale.US, "%.1f", engine.maxZoom) + "," +
+            "\"zoom\":" + String.format(Locale.US, "%.2f", engine.zoomRatio()) + "," +
+            "\"maxZoom\":" + String.format(Locale.US, "%.1f", engine.maxZoom()) + "," +
             "\"torch\":" + engine.torchOn + "," +
-            "\"exposure\":" + engine.exposureIndex + "," +
+            "\"exposure\":" + engine.exposureIndex() + "," +
             "\"limitFps\":" + Prefs.fps + "," +
             "\"quality\":" + Prefs.quality + "," +
             "\"longSide\":" + Prefs.longSide + "," +
