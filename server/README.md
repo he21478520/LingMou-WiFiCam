@@ -7,15 +7,17 @@
 | 组件 | 端口 | 文件 | 作用 |
 | --- | --- | --- | --- |
 | `wificam-relay` | 8081（仅本机） | `relay.py` | 自研单端口 TCP 隧道中继：手机端出站注册，外网请求反向推送到手机；同时提供 `/raw/` 安装包与 OTA 描述下载 |
-| `oldphone-relay` | 8088（公网入口） | `relay_server_v4.7.py` | 原有的旧手机监控中继；v4.6 起把 `/d/`、`/raw/` 桥接到 8081；v4.7 起同端口识别 `REG`/`DATA` 裸 TCP 首行，直接透传给 8081 |
+| `oldphone-relay` | 8088（公网入口） | 你已有的旧手机监控中继 v4.6 + `patch_oldphone_relay_v47.py` | 复用已放行的 8088：v4.6 加 `/d/`、`/raw/` 桥接到 8081；v4.7 加同端口 `REG` / `DATA` 裸 TCP 透传。入口中继源自你原来的 v4.5/v4.6，不在本仓库公开，这里只给补丁脚本 |
 
 云主机安全组只放行 22 / 3389 / ICMP / 8088 / 21115-21119（8081 未对外开放），所以外网统一走 8088：
-HTTP 走 `/d/<deviceId>/...` 桥接，裸 TCP 隧道走 v4.7 的 `REG` / `DATA` 首行识别透传。
 
-## 手机端协议（App 出站，无需公网 IP / 端口映射）
+- HTTP：`/d/<deviceId>/...` 桥接给 8081
+- 裸 TCP 隧道：v4.7 用 `MSG_PEEK` 识别首行 `REG` / `DATA`，整条连接透传给 8081
+
+## 手机端协议（App 出站，不需要公网 IP、不需要端口映射）
 
 ```
-REG <token> <deviceId>\n     # 上线注册，之后保持这条长连接
+REG <token> <deviceId>\n     # 上线注册，之后一直保持这条长连接
 PING\n                       # 每 25s 一次，保 NAT
 DATA <sid>\n                 # 收到 CONNECT 后回连数据通道，之后是纯字节双向透传
 ```
@@ -23,11 +25,11 @@ DATA <sid>\n                 # 收到 CONNECT 后回连数据通道，之后是�
 外网访问：
 
 ```
-http://8.137.212.143:8088/d/<deviceId>/?token=<TOKEN>          # 控制台 / REST
-http://8.137.212.143:8088/d/<deviceId>/stream?token=<TOKEN>    # MJPEG 实时流
-http://8.137.212.143:8088/d/<deviceId>/snapshot.jpg?token=<TOKEN>
-http://8.137.212.143:8088/raw/wificam.json                     # 摄像头端 OTA 描述
-http://8.137.212.143:8088/raw/viewer.json                      # 监看端 OTA 描述
+http://8.137.212.143:8088/d/<deviceId>/?token=<TOKEN>              # 控制台 / REST
+http://8.137.212.143:8088/d/<deviceId>/stream?token=<TOKEN>        # MJPEG 实时流
+http://8.137.212.143:8088/d/<deviceId>/snapshot.jpg?token=<TOKEN>  # 抓一张
+http://8.137.212.143:8088/raw/wificam.json                         # 摄像头端 OTA
+http://8.137.212.143:8088/raw/viewer.json                          # 监看端 OTA
 ```
 
 ## 部署
@@ -52,8 +54,10 @@ Restart=always
 WantedBy=multi-user.target
 UNIT
 
-cp relay_server_v4.7.py /opt/oldphone-relay/relay_server_v4.7.py
-# 把 oldphone-relay.service 的 ExecStart 指向 v4.7 后：
+# 入口中继升到 v4.7（生成的代码里已含 /d/ 桥接与裸 TCP 透传）
+python3 patch_oldphone_relay_v47.py /opt/oldphone-relay/relay_server_v4.6.py \
+        /opt/oldphone-relay/relay_server_v4.7.py
+# 再把 oldphone-relay.service 的 ExecStart 指到 v4.7：
 systemctl daemon-reload
 systemctl enable --now wificam-relay
 systemctl restart oldphone-relay
@@ -65,12 +69,12 @@ systemctl restart oldphone-relay
 curl -s http://127.0.0.1:8081/health
 curl -s http://127.0.0.1:8088/health
 curl -s "http://<公网IP>:8088/d/<deviceId>/api/status?token=<TOKEN>"
-timeout 6 curl -s "http://<公网IP>:8088/d/<deviceId>/stream?token=<TOKEN>" -o /tmp/t.bin   # 数 JPEG 头 \xff\xd8
+timeout 6 curl -s "http://<公网IP>:8088/d/<deviceId>/stream?token=<TOKEN>" -o /tmp/t.bin  # 数 JPEG 头
 ```
 
 ## 踩过的坑（已修，勿重犯）
 
-1. 转发时必须改写 `Connection`（强制 `close`）、剔掉 `X-Token`，否则 keep-alive 会让上游一直不关连接，请求超时。
-2. 大文件只下发一半：`sendall` 返回时内核发送队列里还有数据，立刻 `shutdown(SHUT_RDWR)` 会给对端发 RST 把没发完的部分丢掉。改用 `close_graceful()`（先 `SHUT_WR`，读到 EOF，最多 6s）。
-3. 单端口兼顾 HTTP 与裸 TCP 时要 `MSG_PEEK` 预读首行；无数据时 `recv(MSG_PEEK)` 返回空串（不是阻塞），必须重试而不是直接落到 HTTP 分支。
-4. `relay_server_*.py` 顶层没有 `import socket`，新写的分支里会静默 `NameError`，被 `except` 吞掉后表现成“透传没生效”，要在模块层显式 import。
+1. 转发头必须改写：强制 `Connection: close`、剔掉 `X-Token`，否则上游 keep-alive 不关连接，请求一直等到超时。
+2. 大文件只下一半：`sendall` 返回时内核发送队列里还有数据，这时 `shutdown(SHUT_RDWR)` 会给对端发 RST 把剩余部分丢掉。用 `close_graceful()`（先 `SHUT_WR`，读到 EOF，最多等 6s）才完整。
+3. 单端口兼顾 HTTP 与裸 TCP 要 `MSG_PEEK` 预读首行；对端还没发数据时 `recv(MSG_PEEK)` 返回空串而不是阻塞，必须重试，否则会掉进 HTTP 分支把隧道注册当成坏请求回 400。
+4. `relay_server_*.py` 顶层没有 `import socket`（桥接函数里是局部 import），新分支里会静默 `NameError` 被 `except` 吞掉，表现成「透传没生效」，必须在模块层显式 import。
